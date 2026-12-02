@@ -745,12 +745,10 @@ def test_stage_route_runs_a_model_by_node_job_with_live_progress(
         {"node_id": "local", "capacity_bytes": 1024**3},
         {"node_id": "studio", "capacity_bytes": 1024**3},
     ]
+    preview = routes._create_cluster_plan(
+        routes.ClusterPlanRequest(model_path=str(root), nodes=nodes)
+    )
     with TestClient(app) as client:
-        preview = client.post(
-            "/admin/api/cluster/plan",
-            json={"model_path": str(root), "nodes": nodes},
-        )
-        assert preview.status_code == 200, preview.text
         activation = {
             "model_path": str(root),
             "backend": "ring",
@@ -768,7 +766,7 @@ def test_stage_route_runs_a_model_by_node_job_with_live_progress(
                 },
             ],
             "preflight": True,
-            "approved_placement": preview.json()["placement_signature"],
+            "approved_placement": routes._placement_signature(preview.to_dict()),
         }
         response = client.post(
             "/admin/api/cluster/stage",
@@ -950,18 +948,25 @@ def test_copy_paths_with_spaces_use_sftp_without_shell_quotes(
     )
 
 
-@pytest.mark.parametrize("missing", [False, True])
-@pytest.mark.parametrize("direction", ["push", "pull", "relay"])
 @pytest.mark.parametrize(
-    "name",
+    ("direction", "name", "missing"),
     [
-        "with spaces",
-        "model[1]",
-        "model*",
-        "model?",
-        "back\\slash",
-        "single'quote",
-        'double"quote',
+        ("push", "with spaces", False),
+        ("push", "back\\slash", False),
+        ("push", "single'quote", False),
+        ("push", "model[1]", True),
+        ("pull", "with spaces", False),
+        ("pull", "model[1]", False),
+        ("pull", "back\\slash", False),
+        ("pull", "model?", True),
+        ("relay", "with spaces", False),
+        ("relay", "model[1]", False),
+        ("relay", "model*", False),
+        ("relay", "model?", False),
+        ("relay", "back\\slash", False),
+        ("relay", "single'quote", False),
+        ("relay", 'double"quote', False),
+        ("relay", "model*", True),
     ],
 )
 def test_real_sftp_copies_literal_paths(

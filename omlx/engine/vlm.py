@@ -56,20 +56,33 @@ from ..model_settings import (
     ane_prefill_backend,
     ane_prefill_fraction,
     ced_prefill_on,
+    specprefill_draft,
 )
 from ..models.vlm import VLMModelAdapter
 from ..oqh.format import is_oqh_checkpoint
 from ..patches import qwen35_packed_linear
+from ..patches.ernie5_5 import loading as ernie5_5_loading
+from ..patches.ernie5_5.processing import TokenizedPrompt
+from ..patches.gemma3_prefill_linear import apply_gemma3_prefill_linear_patch
 from ..patches.gemma4_audio import apply_gemma4_audio_patch
+from ..patches.inkling2 import INKLING2_MODEL_TYPES
 from ..patches.inkling2 import vlm as inkling2_vlm
+from ..patches.inkling2.loopcd import apply_loopcd
 from ..patches.mlx_lm_mtp import drafter_target
 from ..patches.mlx_vlm_minimax_m3_compat import a8 as minimax_a8
 from ..patches.mlx_vlm_pixtral_torch_free import apply_pixtral_torch_free_patch
 from ..patches.muse_spark import model as muse_spark_model
 from ..prefill_helper.adapters import adapter_for_model as stage_adapter_for
 from ..prefill_helper.manager import PrefillHelperManager
-from ..reasoning_effort import apply_chat_template_with_reasoning_effort_fallback
+from ..reasoning_effort import (
+    _fallback_candidate,
+    _harmony_effort,
+    apply_chat_template_with_reasoning_effort_fallback,
+)
+from ..specprefill.draft import attach_specprefill_draft
 from ..speculative.dflash import attach_drafter, detach_drafter
+from ..utils.prefix_tokens import MIN_CHARS as PREFIX_TOKENS_MIN_CHARS
+from ..utils.prefix_tokens import encode_prompt, prefix_token_cache_for
 from ..utils.image import (
     compute_image_hash,
     compute_per_image_hashes,
@@ -77,6 +90,7 @@ from ..utils.image import (
     extract_media_from_messages,
     image_hash_prefixes,
 )
+from ..utils.sampling import seed_request_stream
 from ..utils.video import (
     NATIVE_VIDEO_MODEL_TYPES,
     attach_native_video_processor,
@@ -171,6 +185,7 @@ OCR_EXTRA_STOP_SEQUENCES: List[str] = [
 VLM_LANGUAGE_PROMPT_KWARGS = ("mm_token_type_ids", "token_type_ids")
 
 COHERE2_MOE_MODEL_TYPE = "cohere2_moe"
+_TEXT_ONLY_MODEL_NAMES = {"flint": "Flint", "ernie5_5_moe": "ERNIE 5.5"}
 QWEN4_EXP_MODEL_TYPE = "qwen4_exp"
 MINIMAX_M3_VL_MODEL_TYPE = "minimax_m3_vl"
 MINIMAX_M3_MODEL_TYPES = {"minimax_m3", MINIMAX_M3_VL_MODEL_TYPE}
@@ -280,6 +295,79 @@ def _apply_minimax_m3_thinking_mode(
         template_kwargs["thinking_mode"] = "disabled"
 
 
+_HY_V4_THINKING_OFF = {"none", "off", "no_think"}
+
+
+def _apply_hy_v4_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    """Map oMLX thinking switches to Hy4's reasoning_effort (no_think / high).
+
+    The Hy4 template raises on any other effort value, and the generic
+    fallback would then render its default ``high``, so an explicit "off"
+    must become ``no_think`` here.
+    """
+    if model_type not in ("hy_v4_vl", "hy_v4_flash"):
+        return
+    enable_thinking = template_kwargs.pop("enable_thinking", None)
+    effort = template_kwargs.get("reasoning_effort")
+    off = isinstance(effort, str) and effort.strip().lower() in _HY_V4_THINKING_OFF
+    if off or (effort is None and enable_thinking is False):
+        template_kwargs["reasoning_effort"] = "no_think"
+
+
+def _apply_inkling2_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    """Map oMLX thinking switches to Inkling 2's reasoning_effort.
+
+    The template reads only the effort. Without this ``enable_thinking=False``
+    thinks at the default effort, and ``"off"`` raises in the template and is
+    retried as ``"low"``.
+    """
+    if model_type not in INKLING2_MODEL_TYPES:
+        return
+    effort = template_kwargs.get("reasoning_effort")
+    off = isinstance(effort, str) and effort.strip().lower() in ("off", "no_think")
+    if off or (effort is None and template_kwargs.get("enable_thinking") is False):
+        template_kwargs["reasoning_effort"] = "none"
+
+
+def _apply_ernie5_5_reasoning_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    if model_type != "ernie5_5_moe":
+        return
+    effort = template_kwargs.pop("reasoning_effort", None)
+    if effort is None:
+        return
+    level = str(effort).strip().lower()
+    if level in ("none", "off"):
+        template_kwargs["enable_thinking"] = False
+    elif (mapped := _harmony_effort(level)) is not None:
+        template_kwargs["reasoning_effort"] = mapped
+    elif _fallback_candidate(level) is None:
+        raise InvalidRequestError(
+            "ERNIE 5.5 reasoning_effort must be low, medium, high, or none; "
+            f"got {effort!r}.",
+            field="reasoning_effort",
+        )
+
+
+def _apply_template_thinking_mode(
+    model_type: str | None,
+    template_kwargs: dict[str, Any],
+) -> None:
+    """Translate oMLX thinking switches into model-specific template kwargs."""
+    _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
+    _apply_hy_v4_reasoning_mode(model_type, template_kwargs)
+    _apply_inkling2_reasoning_mode(model_type, template_kwargs)
+    _apply_ernie5_5_reasoning_mode(model_type, template_kwargs)
+
+
 def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id: Any):
     from mlx_vlm.tokenizer_utils import load_tokenizer
     from mlx_vlm.utils import StoppingCriteria
@@ -299,12 +387,16 @@ def _attach_vlm_tokenizer_runtime(tokenizer: Any, model_path: Path, eos_token_id
     return tokenizer
 
 
-def _load_cohere2_moe_text_model(
+def _load_text_model_with_tokenizer_fallback(
     model_name: str,
     *,
     trust_remote_code: bool = False,
 ):
-    """Load Cohere2 MoE through mlx-vlm with a tokenizer-only fallback."""
+    """Load a text-only mlx-vlm family with a tokenizer-only fallback.
+
+    Used when the checkpoint's processor class is missing from the installed
+    transformers (Cohere2 MoE).
+    """
     from mlx_vlm.utils import get_model_path, load_model, load_processor
     from transformers import AutoTokenizer
 
@@ -326,7 +418,7 @@ def _load_cohere2_moe_text_model(
         )
     except Exception as exc:
         logger.debug(
-            "mlx-vlm processor load failed for Cohere2 MoE %s; "
+            "mlx-vlm processor load failed for %s; "
             "falling back to AutoTokenizer: %s",
             model_name,
             exc,
@@ -784,63 +876,6 @@ def _is_mlx_format_safetensors_dir(model_dir: Path) -> bool:
     return isinstance(metadata, dict) and metadata.get("format") == "mlx"
 
 
-def _gemma4_global_kv_from_per_layer_config(config: dict) -> dict[str, int]:
-    """Derive Gemma4's legacy full-attention head fields from ``per_layer_config``.
-
-    Newer Gemma4 checkpoints (Transformers >= 5.15) record the ``head_dim`` /
-    ``num_key_value_heads`` overrides of the full-attention layers under
-    ``text_config.per_layer_config`` instead of the legacy global
-    ``global_head_dim`` / ``num_global_key_value_heads`` fields. The pinned
-    mlx-vlm Gemma4 loader reads only the legacy fields, so it sizes the
-    full-attention K/V projections with the sliding-window head count and
-    ``load_weights`` fails with a shape mismatch (#3537).
-
-    Returns the legacy fields that are absent from ``text_config`` and can be
-    derived unambiguously (every overridden full-attention layer agrees), or
-    an empty dict.
-    """
-    text_config = config.get("text_config")
-    if not isinstance(text_config, dict):
-        return {}
-    model_type = str(text_config.get("model_type") or config.get("model_type") or "")
-    if not model_type.startswith("gemma4"):
-        return {}
-    per_layer = text_config.get("per_layer_config")
-    if not isinstance(per_layer, dict) or not per_layer:
-        return {}
-    layer_types = text_config.get("layer_types")
-    if not isinstance(layer_types, list):
-        layer_types = None
-
-    derived: dict[str, int] = {}
-    for legacy_key, layer_key in (
-        ("global_head_dim", "head_dim"),
-        ("num_global_key_value_heads", "num_key_value_heads"),
-    ):
-        if text_config.get(legacy_key) is not None:
-            continue
-        values: set[int] = set()
-        for layer_id, overrides in per_layer.items():
-            if not isinstance(overrides, dict) or overrides.get(layer_key) is None:
-                continue
-            if layer_types is not None:
-                try:
-                    layer_idx = int(layer_id)
-                except (TypeError, ValueError):
-                    continue
-                if not 0 <= layer_idx < len(layer_types):
-                    continue
-                if layer_types[layer_idx] != "full_attention":
-                    continue
-            try:
-                values.add(int(overrides[layer_key]))
-            except (TypeError, ValueError):
-                continue
-        if len(values) == 1:
-            derived[legacy_key] = values.pop()
-    return derived
-
-
 @contextlib.contextmanager
 def _preserve_gemma4_unified_image_processor_on_load(model_dir: Path):
     """Keep the gemma4_unified image processor built from processor_config.json.
@@ -859,55 +894,6 @@ def _preserve_gemma4_unified_image_processor_on_load(model_dir: Path):
         yield
     finally:
         _vu.load_image_processor = original
-
-
-@contextlib.contextmanager
-def _derive_gemma4_global_kv_on_load(model_dir: Path):
-    """Feed ``per_layer_config``-only Gemma4 head overrides to the mlx-vlm loader.
-
-    Wraps ``mlx_vlm.utils.load_config`` for one ``vlm_load(...)`` so the
-    config handed to the Gemma4 ``TextConfig`` carries ``global_head_dim`` /
-    ``num_global_key_value_heads`` derived from ``per_layer_config`` when the
-    checkpoint does not spell them out (#3537). Checkpoints that already
-    carry the legacy fields, and non-Gemma4 models, are untouched.
-    """
-    config_path = model_dir / "config.json"
-    try:
-        config = json.loads(config_path.read_text())
-    except Exception:
-        yield
-        return
-    derived = (
-        _gemma4_global_kv_from_per_layer_config(config)
-        if isinstance(config, dict)
-        else {}
-    )
-    if not derived:
-        yield
-        return
-
-    import mlx_vlm.utils as _vu
-
-    original_load_config = _vu.load_config
-
-    def _patched_load_config(model_path, **kwargs):
-        loaded = original_load_config(model_path, **kwargs)
-        text_config = loaded.get("text_config") if isinstance(loaded, dict) else None
-        if isinstance(text_config, dict):
-            for key, value in derived.items():
-                if text_config.get(key) is None:
-                    text_config[key] = value
-        return loaded
-
-    logger.info(
-        "derive_gemma4_global_kv_on_load: per_layer_config -> %s",
-        ", ".join(f"{k}={v}" for k, v in derived.items()),
-    )
-    _vu.load_config = _patched_load_config
-    try:
-        yield
-    finally:
-        _vu.load_config = original_load_config
 
 
 @contextlib.contextmanager
@@ -1593,6 +1579,8 @@ def _count_image_tokens_real(
     minp = getattr(ip, "min_pixels", None)
     maxp = getattr(ip, "max_pixels", None)
     qwen_ok = all(isinstance(x, int) and x > 0 for x in (ps, ms, minp, maxp))
+    # Processors with extra placeholder tokens (Hy4's row newlines) count exactly.
+    token_counter = getattr(ip, "count_image_tokens", None)
     patch_counter = getattr(ip, "get_number_of_image_patches", None)
     glm_ok = (
         callable(patch_counter)
@@ -1618,8 +1606,13 @@ def _count_image_tokens_real(
 
     total = 0
     for wh in dimensions:
-        if wh is None or not (qwen_ok or glm_ok):
+        if wh is None or not (qwen_ok or glm_ok or callable(token_counter)):
             total += upper_bound
+        elif callable(token_counter):
+            try:
+                total += int(token_counter(wh[1], wh[0]))
+            except Exception:
+                total += upper_bound
         elif glm_ok:
             try:
                 total += int(patch_counter(wh[1], wh[0]) // (ms**2))
@@ -1767,6 +1760,7 @@ class VLMBatchedEngine(BaseEngine):
         # Set after load for checkpoints that take native video input.
         self._native_video = False
         self._tokenizer = None
+        self._prefix_tokens = None
         self._adapter = None
         self._engine = None
         self._loaded = False
@@ -1781,6 +1775,8 @@ class VLMBatchedEngine(BaseEngine):
         # Holds the DFlash block drafter attached to Lightning MTP when
         # dflash_enabled.
         self._dflash_drafter: Any | None = None
+        self.specprefill_draft_path: str | None = None
+        self.specprefill_failed_draft: str | None = None
         self._diffusion_family: str | None = None
         self._diffusion_lock = asyncio.Lock()
         self._diffusion_active_requests = 0
@@ -2050,7 +2046,6 @@ class VLMBatchedEngine(BaseEngine):
                 _strip_audio_config_if_orphaned(Path(self._model_name)),
                 _strip_vision_config_if_orphaned(Path(self._model_name)),
                 _drop_gemma4_mlx_shared_kv_extras_on_load(Path(self._model_name)),
-                _derive_gemma4_global_kv_on_load(Path(self._model_name)),
                 _preserve_gemma4_unified_image_processor_on_load(
                     Path(self._model_name)
                 ),
@@ -2092,6 +2087,19 @@ class VLMBatchedEngine(BaseEngine):
                     model, processor = custom_loaded
                     return model, processor
 
+                if model_type == "hy_v4_flash" and getattr(
+                    self._model_settings, "hy4_engram_ssd_offload", False
+                ):
+                    from ..patches.hy_v4.engram_ssd import load
+
+                    return load(
+                        self._model_name,
+                        trust_remote_code=self._trust_remote_code,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                    )
+
                 if model_type == "deepseek_v41":
                     from ..patches.deepseek_v41.loading import load
 
@@ -2119,8 +2127,20 @@ class VLMBatchedEngine(BaseEngine):
                             getattr(self._model_settings, "a8_prefill_min_tokens", 128)
                         ),
                     )
-                if model_type == "inkling2":
-                    return inkling2_vlm.load(self._model_name)
+                if model_type == "ernie5_5_moe":
+                    return ernie5_5_loading.load(
+                        self._model_name,
+                        trust_remote_code=self._trust_remote_code,
+                    )
+                if model_type in INKLING2_MODEL_TYPES:
+                    loaded = inkling2_vlm.load(
+                        self._model_name,
+                        lazy=getattr(
+                            self._model_settings, "moe_expert_offload_enabled", False
+                        ),
+                    )
+                    apply_loopcd(loaded[0], self._model_settings)
+                    return loaded
                 if model_type == "muse_spark":
                     return muse_spark_model.load(
                         self._model_name,
@@ -2129,7 +2149,7 @@ class VLMBatchedEngine(BaseEngine):
                         ),
                     )
                 if model_type == COHERE2_MOE_MODEL_TYPE:
-                    return _load_cohere2_moe_text_model(
+                    return _load_text_model_with_tokenizer_fallback(
                         self._model_name,
                         trust_remote_code=self._trust_remote_code,
                     )
@@ -2513,6 +2533,12 @@ class VLMBatchedEngine(BaseEngine):
             # OptiQ owns preprocessing and encoding; cache hooks cannot split them.
             self._vision_cache_enabled = False
 
+        if getattr(self._processor, "tool_parser_type", None) == "deepseek_v4":
+            from ..patches.deepseek_v4.tokenizer_patch import (
+                install_vlm_tokenizer_protocol,
+            )
+            install_vlm_tokenizer_protocol(self._processor.tokenizer)
+
         # Extract tokenizer from processor with deep-copy for thread safety.
         # The processor keeps the original tokenizer for executor-thread work
         # (_prepare_vision_inputs / prepare_inputs), while this deep copy is
@@ -2531,6 +2557,7 @@ class VLMBatchedEngine(BaseEngine):
             raise RuntimeError(
                 f"VLM processor for {self._model_name} did not provide a usable tokenizer"
             )
+        self._prefix_tokens = prefix_token_cache_for(self._tokenizer)
 
         if self.is_diffusion_model:
             self._inject_tool_calling(self._tokenizer)
@@ -2542,6 +2569,11 @@ class VLMBatchedEngine(BaseEngine):
         # mlx-vlm models now handle per-sequence mx.array offsets natively
         # and batched decode is fixed, so no separate mlx-lm decode model needed.
         self._adapter = VLMModelAdapter(self._vlm_model)
+
+        if self.model_type == "gemma3":
+            patched = apply_gemma3_prefill_linear_patch(self._vlm_model)
+            if patched:
+                logger.info("Gemma 3 dense prefill enabled for %d projections", patched)
 
         # Create scheduler config
         scheduler_config = (
@@ -2866,85 +2898,11 @@ class VLMBatchedEngine(BaseEngine):
             logger.debug("qwen3_5 padded-row attention patch not applied", exc_info=True)
         scheduler.refresh_ssd_layer_signature()
 
-        # SpecPrefill: load draft model and pass to scheduler
-        if self._model_settings is not None:
-            specprefill_draft = getattr(
-                self._model_settings, "specprefill_draft_model", None
+        draft_path = specprefill_draft(self._model_settings)
+        if draft_path:
+            await loop.run_in_executor(
+                get_mlx_executor(), attach_specprefill_draft, self, draft_path
             )
-            specprefill_enabled = getattr(
-                self._model_settings, "specprefill_enabled", False
-            )
-            if specprefill_enabled and specprefill_draft:
-                try:
-                    from ..utils.model_loading import (
-                        lm_load_compat as mlx_lm_load,
-                    )
-                    from ..utils.model_loading import (
-                        maybe_load_custom_quantization,
-                    )
-                    from ..utils.tokenizer import get_tokenizer_config
-
-                    def _load_draft():
-                        from ..patches.mlx_lm_mtp import set_mtp_active
-                        from ..utils.model_loading import materialize_lazy_state
-
-                        was_mtp = False
-                        try:
-                            from ..patches.mlx_lm_mtp import is_mtp_active
-
-                            was_mtp = is_mtp_active()
-                        except Exception:
-                            pass
-                        set_mtp_active(False)
-                        try:
-                            custom_loaded = maybe_load_custom_quantization(
-                                specprefill_draft,
-                                is_vlm=False,
-                            )
-                            if custom_loaded is not None:
-                                draft_model, _ = custom_loaded
-                            else:
-                                draft_tokenizer_config = get_tokenizer_config(
-                                    specprefill_draft,
-                                    trust_remote_code=self._trust_remote_code,
-                                )
-                                draft_model, _ = mlx_lm_load(
-                                    specprefill_draft,
-                                    tokenizer_config=draft_tokenizer_config,
-                                    trust_remote_code=self._trust_remote_code,
-                                )
-                            # Materialize frozen buffers (RoPE freqs, etc.)
-                            # on the loader thread. mlx_lm.load only does
-                            # mx.eval(model.parameters()) and leaves siblings
-                            # lazy bound to this thread's stream. Without
-                            # this, the first score_tokens() call from
-                            # Scheduler.step on the per-engine executor
-                            # thread raises "no Stream(gpu, X) in current
-                            # thread". Same root cause and fix as e93c408
-                            # for the VLM MTP drafter.
-                            materialize_lazy_state(draft_model)
-                            return draft_model
-                        finally:
-                            set_mtp_active(was_mtp)
-
-                    draft_model = await loop.run_in_executor(
-                        get_mlx_executor(), _load_draft
-                    )
-                    self._engine.engine.scheduler.set_specprefill_draft_model(
-                        draft_model,
-                        draft_model_name=specprefill_draft,
-                        keep_pct=getattr(
-                            self._model_settings, "specprefill_keep_pct", None
-                        ),
-                        threshold=getattr(
-                            self._model_settings, "specprefill_threshold", None
-                        ),
-                    )
-                    logger.info(
-                        f"SpecPrefill: draft model loaded ({specprefill_draft})"
-                    )
-                except Exception as e:
-                    logger.error(f"SpecPrefill: draft model load failed: {e}")
 
         # Inject mlx-lm tool calling support into VLM tokenizer
         self._inject_tool_calling(self._tokenizer)
@@ -3048,6 +3006,10 @@ class VLMBatchedEngine(BaseEngine):
         if engine:
             await engine.stop()
 
+        engram = getattr(self._vlm_model, "_omlx_engram_ssd", None)
+        if engram is not None:
+            engram.close()
+
         if self._vision_cache is not None:
             try:
                 self._vision_cache.close()
@@ -3072,9 +3034,12 @@ class VLMBatchedEngine(BaseEngine):
                 "_processor",
                 "_adapter",
                 "_tokenizer",
+                "_prefix_tokens",
                 "_grammar_compiler",
                 "_vlm_mtp_drafter",
                 "_dflash_drafter",
+                "specprefill_draft_path",
+                "specprefill_failed_draft",
                 "_diffusion_family",
                 "_optiq_vision_frontend",
             ),
@@ -3545,6 +3510,8 @@ class VLMBatchedEngine(BaseEngine):
                     skip_audio_token=role != "user" or msg_num_audios == 0,
                     num_images=msg_num_images,
                     num_audios=msg_num_audios,
+                    # Phi-3-V numbers images across the whole conversation.
+                    image_offset=num_images - remaining_images - msg_num_images,
                 )
                 # Prompt-only message formats render a plain string instead of a
                 # role/content dict; there is no content list to collapse.
@@ -4322,9 +4289,10 @@ class VLMBatchedEngine(BaseEngine):
         num_videos = len(videos) if videos else 0
 
         model_type = self.model_type or _read_config_model_type(self._model_name) or ""
-        if model_type == "flint" and (num_images or num_audios or num_videos):
+        text_only_name = _TEXT_ONLY_MODEL_NAMES.get(model_type)
+        if text_only_name and (num_images or num_audios or num_videos):
             raise InvalidRequestError(
-                "Flint is a text-only model and does not support "
+                f"{text_only_name} is a text-only model and does not support "
                 "image, audio, or video input.",
                 field="messages",
             )
@@ -4343,6 +4311,10 @@ class VLMBatchedEngine(BaseEngine):
             )
 
         cumulative_hashes = image_hash_prefixes(images)
+        if model_type == QWEN4_EXP_MODEL_TYPE:
+            # 0.8.0 and 0.8.1 stored Qwen4 image KV without the h/w MRoPE axes.
+            # A new image key keeps those cached blocks from being restored.
+            cumulative_hashes = [f"{h}:mrope-hw" for h in cumulative_hashes]
 
         # Normalize audio to numpy float32 arrays expected by processor.
         # Request-facing string paths are rejected before this point; remaining
@@ -4440,7 +4412,7 @@ class VLMBatchedEngine(BaseEngine):
             template_kwargs["tools"] = tools
         if chat_template_kwargs:
             template_kwargs.update(chat_template_kwargs)
-        _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
+        _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
         if prompt_only:
@@ -4500,11 +4472,18 @@ class VLMBatchedEngine(BaseEngine):
             if fast is not None:
                 fast_cached_features = fast.pop("cached_image_features", None)
                 inputs = fast
+        if inputs is None and isinstance(prompt, TokenizedPrompt):
+            inputs = {"input_ids": mx.array([prompt.token_ids])}
         if inputs is None:
             prompts = [prompt] if isinstance(prompt, str) else prompt
             # A text-only chat template renders images as prose, and the
             # processor then fails with a misleading image-count error.
-            image_token = getattr(self._processor, "image_token", None)
+            # Gemma 3 expands boi_token into image tokens in its processor.
+            image_token = getattr(
+                self._processor,
+                "boi_token" if model_type == "gemma3" else "image_token",
+                None,
+            )
             texts = [item for item in prompts if isinstance(item, str)]
             if (
                 num_images
@@ -4524,14 +4503,29 @@ class VLMBatchedEngine(BaseEngine):
             # one image per prompt. A single prompt string keeps every page.
             if model_type == "unlimited-ocr" and isinstance(prompt, str):
                 prompts = prompt
-            # Tokenize text and preprocess images and audio
-            inputs = prepare_inputs(
-                self._processor,
-                images=images if images else None,
-                audio=audio if audio else None,
-                videos=videos if videos else None,
-                prompts=prompts,
-            )
+            prefix_tokens = getattr(self, "_prefix_tokens", None)
+            if (
+                prefix_tokens is not None
+                and not images
+                and not audio
+                and not videos
+                and isinstance(prompt, str)
+                and len(prompt) >= PREFIX_TOKENS_MIN_CHARS
+            ):
+                # mlx-vlm: text-only prepare_inputs adds no special tokens
+                ids = prefix_tokens.encode(prompt)
+                inputs = {
+                    "input_ids": mx.array([ids], dtype=mx.int32),
+                    "attention_mask": mx.ones((1, len(ids)), dtype=mx.int32),
+                }
+            else:
+                inputs = prepare_inputs(
+                    self._processor,
+                    images=images if images else None,
+                    audio=audio if audio else None,
+                    videos=videos if videos else None,
+                    prompts=prompts,
+                )
 
         input_ids = inputs["input_ids"]
         pixel_values = inputs.get("pixel_values")
@@ -4568,7 +4562,7 @@ class VLMBatchedEngine(BaseEngine):
                     prefix_template_kwargs["tools"] = tools
                 if chat_template_kwargs:
                     prefix_template_kwargs.update(chat_template_kwargs)
-                _apply_minimax_m3_thinking_mode(model_type, prefix_template_kwargs)
+                _apply_template_thinking_mode(model_type, prefix_template_kwargs)
 
                 images_consumed = 0
                 for msg_idx, msg_num_images in image_message_ranges:
@@ -4979,7 +4973,7 @@ class VLMBatchedEngine(BaseEngine):
                 template_kwargs["enable_thinking"] = self._enable_thinking
             if chat_template_kwargs:
                 template_kwargs.update(chat_template_kwargs)
-            _apply_minimax_m3_thinking_mode(self.model_type, template_kwargs)
+            _apply_template_thinking_mode(self.model_type, template_kwargs)
 
             try:
                 return apply_chat_template_with_reasoning_effort_fallback(
@@ -5056,18 +5050,16 @@ class VLMBatchedEngine(BaseEngine):
         from the full prompt token count (system-only messages usually can't be
         templated on their own). Shared by ``chat`` and ``stream_chat`` so the
         non-streaming path protects the system prompt identically. No-op unless
-        the model has SpecPrefill enabled and the request has a system prompt.
+        SpecPrefill applies to the request and the request has a system prompt.
 
         ``prompt`` is the already-tokenized VLM prompt (a list of token IDs,
         per ``_process_chat_messages``), so the full-prompt count is just its
         length rather than a re-encode.
         """
-        specprefill_model_enabled = (
-            getattr(self._model_settings, "specprefill_enabled", False)
-            if self._model_settings
-            else False
-        )
-        if not (specprefill_model_enabled and kwargs.get("specprefill") is not False):
+        enabled = kwargs.get("specprefill")
+        if enabled is None:
+            enabled = getattr(self._model_settings, "specprefill_enabled", False)
+        if not enabled:
             return
         non_system = [
             m for m in messages if m.get("role") not in ("system", "developer")
@@ -5996,7 +5988,7 @@ class VLMBatchedEngine(BaseEngine):
             template_kwargs["tools"] = tools
         if chat_template_kwargs:
             template_kwargs.update(chat_template_kwargs)
-        _apply_minimax_m3_thinking_mode(model_type, template_kwargs)
+        _apply_template_thinking_mode(model_type, template_kwargs)
 
         template_target = self._chat_template_target(model_type)
         try:
@@ -6104,8 +6096,7 @@ class VLMBatchedEngine(BaseEngine):
         except Exception:
             limit_ctx = contextlib.nullcontext()
 
-        if seed is not None:
-            mx.random.seed(seed)
+        seed_request_stream(seed)
 
         tokenizer = self._tokenizer
         if hasattr(tokenizer, "stopping_criteria"):
@@ -6358,7 +6349,9 @@ class VLMBatchedEngine(BaseEngine):
             chat_template_kwargs=chat_template_kwargs,
             is_partial=is_partial,
         )
-        return prompt, list(self._tokenizer.encode(prompt))
+        return prompt, encode_prompt(
+            self._tokenizer, getattr(self, "_prefix_tokens", None), prompt
+        )
 
     async def tokenize_chat(
         self,
