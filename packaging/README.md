@@ -62,4 +62,6 @@ packaging/
 
 Drag `apps/omlx-mac/build/Stage/oMLX.app` to `/Applications`, or `open` it in place. The app shows up in the menu bar. Finish the first-run wizard (storage and API key), then start the server.
 
+To upgrade an existing `/Applications/oMLX.app` from the current checkout, run `apps/omlx-mac/Scripts/install-local.sh`. It builds the app, restarts the managed server, and moves the old app to the Trash after the health check passes. It restores the previous app if the upgrade fails. Use `PYTHON_BIN` to choose an existing Python 3.11 build environment, or let the script provision it with `uv`.
+
 The DMGs on the [Releases](https://github.com/jundot/omlx/releases) page come from a maintainer pipeline outside this repo. This section is for developers building from source.
