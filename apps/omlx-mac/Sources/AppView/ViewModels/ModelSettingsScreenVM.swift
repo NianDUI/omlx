@@ -39,7 +39,7 @@ final class ModelSettingsScreenVM {
         case temperature, topP, topK, minP
         case repetitionPenalty, presencePenalty, ttl
         case enableThinking, ssdNgramOffload
-        case deepseekV41CedPrefill, qwen4GdnDecodeWideProj, activationFp16
+        case deepseekV41CedPrefill, activationFp16
         case prefillHelper
         case thinkingBudgetEnabled, thinkingBudgetTokens
         case limitToolResults, toolResultLimitTokens
@@ -162,31 +162,6 @@ final class ModelSettingsScreenVM {
         ]
     }
 
-    static var dflashDraftQuantWeightBitsOptions: [(String, String)] {
-        [
-            ("2", String(localized: "settings.dflash.quant.weight.2",
-                         defaultValue: "2-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("4", String(localized: "settings.dflash.quant.weight.4",
-                         defaultValue: "4-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-            ("8", String(localized: "settings.dflash.quant.weight.8",
-                         defaultValue: "8-bit",
-                         comment: "DFlash draft quantization weight bits option")),
-        ]
-    }
-
-    static var dflashDraftQuantGroupSizeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.quant.group.default",
-                        defaultValue: "default",
-                        comment: "DFlash draft quantization group size — use server default")),
-            ("32", "32"),
-            ("64", "64"),
-            ("128", "128"),
-        ]
-    }
-
     static var mtpDepthOptions: [(String, String)] {
         let adaptive = String(localized: "settings.acceleration.mtp.depth.adaptive",
                               defaultValue: "Model default",
@@ -196,23 +171,6 @@ final class ModelSettingsScreenVM {
                                 defaultValue: "\(depth) tokens",
                                 comment: "Lightning MTP depth option; placeholder is the maximum draft token count"))
         }
-    }
-
-    static var dflashVerifyModeOptions: [(String, String)] {
-        [
-            ("", String(localized: "settings.dflash.verify_mode.default",
-                        defaultValue: "default (adaptive)",
-                        comment: "DFlash verify mode option meaning the server default is used")),
-            ("adaptive", String(localized: "settings.dflash.verify_mode.adaptive",
-                                defaultValue: "adaptive",
-                                comment: "DFlash verify mode: shrinks block size when acceptance drops")),
-            ("dflash", String(localized: "settings.dflash.verify_mode.dflash",
-                              defaultValue: "dflash",
-                              comment: "DFlash verify mode: standard dflash verifier")),
-            ("off", String(localized: "settings.dflash.verify_mode.off",
-                           defaultValue: "off",
-                           comment: "DFlash verify mode: always verify the whole block")),
-        ]
     }
 
     /// `config_model_type` values that surface IndexCache in the HTML
@@ -228,6 +186,9 @@ final class ModelSettingsScreenVM {
     /// (`VLM_MTP_DRAFTER_CONFIG_MODEL_TYPES`).
     static let vlmMtpDrafterConfigModelTypes: Set<String> = [
         "gemma4_assistant", "gemma4_unified_assistant", "qwen3_5_mtp",
+    ]
+    static let dflashDrafterConfigModelTypes: Set<String> = [
+        "muse_glimmer_assistant",
     ]
     static let diffusionUnsupportedCtKwargKeys: Set<String> = [
         "enable_thinking", "reasoning_effort", "preserve_thinking",
@@ -278,7 +239,6 @@ final class ModelSettingsScreenVM {
     var prefillHelperAvailable: Bool = true
     var prefillHelperStatus: PrefillHelperStatusDTO? = nil
     var prefillHelperBusy: Bool = false
-    var qwen4GdnDecodeWideProj: Bool = false
     var activationFp16Enabled: Bool = false
     var thinkingBudgetEnabled: Bool = false
     var thinkingBudgetTokens: String = "8192"
@@ -395,7 +355,7 @@ final class ModelSettingsScreenVM {
     // Experimental: DFlash
     var dflashEnabled: Bool = false
     var dflashDraftModel: String = ""
-    var dflashDraftQuantEnabled: Bool = false
+    var dflashDraftQuantEnabled: Bool = true
     var dflashDraftQuantWeightBits: String = "4"
     var dflashDraftQuantGroupSize: String = ""
     var dflashVerifyMode: String = ""
@@ -524,13 +484,13 @@ final class ModelSettingsScreenVM {
         model?.reasoningEffortOptions ?? []
     }
 
-    var isQwen4Exp: Bool { normalizedConfigModelType == "qwen4_exp" }
+    var isQwen4Exp: Bool { ["qwen4_exp", "qwen4_moe"].contains(normalizedConfigModelType) }
 
     var isDeepseekV41: Bool { normalizedConfigModelType == "deepseek_v41" }
 
     /// One SSD N-gram Offload switch serves Qwen4 PLE and DeepSeek V4.1
     /// Engram. Qwen4 is checked first, as in the web admin.
-    private var usesQwen4PleOffload: Bool { isQwen4Exp && qwen4PleSsdOffloadSupported }
+    private var usesQwen4PleOffload: Bool { qwen4PleSsdOffloadSupported }
 
     var ssdNgramOffloadSupported: Bool {
         usesQwen4PleOffload || (isDeepseekV41 && deepseekV41EngramSsdOffloadSupported)
@@ -585,7 +545,7 @@ final class ModelSettingsScreenVM {
         case .topP, .topK, .minP, .repetitionPenalty, .presencePenalty:
             return true
         case .enableThinking, .ssdNgramOffload,
-             .deepseekV41CedPrefill, .qwen4GdnDecodeWideProj, .activationFp16,
+             .deepseekV41CedPrefill, .activationFp16,
              .prefillHelper,
              .thinkingBudgetEnabled, .thinkingBudgetTokens:
             return true
@@ -769,7 +729,6 @@ final class ModelSettingsScreenVM {
                 self.prefillHelperNodeID = s?.prefillHelperNodeId ?? ""
                 self.prefillHelperLayers = s?.prefillHelperLayers
                 self.prefillHelperStatus = m.prefillHelper
-                self.qwen4GdnDecodeWideProj = s?.qwen4GdnDecodeWideProj ?? false
                 self.activationFp16Enabled = s?.activationFp16Enabled ?? false
                 self.thinkingBudgetEnabled = s?.thinkingBudgetEnabled ?? false
                 self.thinkingBudgetTokens = s?.thinkingBudgetTokens.map(String.init) ?? "8192"
@@ -838,7 +797,7 @@ final class ModelSettingsScreenVM {
                 self.specprefillThreshold = s?.specprefillThreshold.map(String.init) ?? "8192"
                 self.dflashEnabled = s?.dflashEnabled ?? false
                 self.dflashDraftModel = s?.dflashDraftModel ?? ""
-                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? false
+                self.dflashDraftQuantEnabled = s?.dflashDraftQuantEnabled ?? true
                 self.dflashDraftQuantWeightBits = s?.dflashDraftQuantWeightBits.map(String.init) ?? "4"
                 self.dflashDraftQuantGroupSize = s?.dflashDraftQuantGroupSize.map(String.init) ?? ""
                 self.dflashVerifyMode = s?.dflashVerifyMode ?? ""
@@ -938,9 +897,6 @@ final class ModelSettingsScreenVM {
         case .deepseekV41CedPrefill:
             guard isDeepseekV41 else { return }
             patch.deepseekV41CedPrefillEnabled = deepseekV41CedPrefillEnabled
-        case .qwen4GdnDecodeWideProj:
-            guard isQwen4Exp else { return }
-            patch.qwen4GdnDecodeWideProj = qwen4GdnDecodeWideProj
         case .prefillHelper:
             guard prefillHelperSupported else { return }
             let off = prefillHelperNodeID.isEmpty
@@ -1308,18 +1264,44 @@ final class ModelSettingsScreenVM {
         refreshProfileDirty()
     }
 
-    /// Options for SpecPrefill / DFlash draft-model dropdowns. Filters
-    /// out the current model so it can't pick itself as its own draft.
+    /// Options for the SpecPrefill draft-model dropdown. Filters out the
+    /// current model so it can't pick itself as its own draft.
     func draftModelOptions() -> [(String, String)] {
-        var out: [(String, String)] = [
-            ("", String(localized: "settings.draft_model.placeholder",
-                        defaultValue: "Select draft model…",
-                        comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker")),
-        ]
+        var out = [Self.draftModelPlaceholder]
         for m in allModels where m.id != modelID {
-            out.append((m.modelPath ?? m.id, m.id))
+            out.append((m.modelPath ?? m.id, m.displayTitle))
         }
         return out
+    }
+
+    private static var draftModelPlaceholder: (String, String) {
+        ("", String(localized: "settings.draft_model.placeholder",
+                    defaultValue: "Select draft model…",
+                    comment: "Initial placeholder option in the SpecPrefill/DFlash draft-model picker"))
+    }
+
+    func dflashDraftModelOptions() -> [(String, String)] {
+        let base = allModels.filter { m in
+            m.id != modelID && m.virtual != true
+                && (m.modelType == nil || m.modelType == "llm" || m.modelType == "vlm")
+        }
+        let drafters = base.filter(Self.isDflashDraftModel)
+        return [Self.draftModelPlaceholder]
+            + (drafters.isEmpty ? base : drafters).map { ($0.modelPath ?? $0.id, $0.displayTitle) }
+    }
+
+    static func isDflashDraftModel(_ model: ModelDTO) -> Bool {
+        if let type = model.configModelType?.lowercased(),
+           dflashDrafterConfigModelTypes.contains(type) {
+            return true
+        }
+        let searchText = [model.id, model.modelPath, model.sourceRepoId, model.configModelType]
+            .compactMap { $0 }
+            .joined(separator: " ")
+        return searchText.range(
+            of: #"(^|[-_/\s])dflash[0-9]*($|[-_/\s])"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
     }
 
     /// Draft-model options for VLM MTP. mlx-vlm's MTP loop takes an
@@ -1339,7 +1321,7 @@ final class ModelSettingsScreenVM {
         ]
         for m in allModels
         where Self.isVlmMtpDraftModelCandidate(m, currentModelID: modelID) {
-            out.append((m.id, m.id))
+            out.append((m.id, m.displayTitle))
         }
         return out
     }
@@ -1673,11 +1655,6 @@ final class ModelSettingsScreenVM {
                 items.append(String(localized: "settings.summary.ced_prefill",
                                     defaultValue: "CED Prefill",
                                     comment: "Short name of DeepSeek V4.1 CED prefill in the Acceleration row value"))
-            }
-            if isQwen4Exp && qwen4GdnDecodeWideProj {
-                items.append(String(localized: "settings.summary.qwen4_wide_decode",
-                                    defaultValue: "Extended Fused Decode",
-                                    comment: "Short name of Qwen4 extended fused decode in the Acceleration row value"))
             }
             if showsA8Prefill && a8PrefillEnabled {
                 items.append(String(localized: "settings.summary.qwen_oq_a8",

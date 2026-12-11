@@ -53,6 +53,7 @@ from mlx_lm.models.switch_layers import (
 
 from ..custom_kernels.moe_staging import EXPERTS, MAX_BYTES, Staging
 from ..custom_kernels.moe_staging import NATIVE_AVAILABLE as STAGING_AVAILABLE
+from ..model_settings import is_qwen4_exp_model_type
 from ..scheduler import _sync_and_clear_cache
 
 logger = logging.getLogger(__name__)
@@ -173,13 +174,13 @@ class CheckpointExpertStore:
     def plan_expert(self, name: str, expert: int) -> _ReadPlan:
         """Plan one expert's slab of a stacked ``[num_experts, ...]`` tensor."""
         _, _, shape, _ = self._specs[name]
-        slab = int(np.prod(shape[1:]))
+        slab = math.prod(shape[1:])
         return self._plan(name, expert * slab, slab, shape[1:])
 
     def plan_tensor(self, name: str) -> _ReadPlan:
         """Plan a whole tensor (per-expert checkpoint layouts)."""
         _, _, shape, _ = self._specs[name]
-        return self._plan(name, 0, int(np.prod(shape)), shape)
+        return self._plan(name, 0, math.prod(shape), shape)
 
     @staticmethod
     def read(plan: _ReadPlan) -> bytes:
@@ -1150,7 +1151,7 @@ def apply_moe_expert_offload(
     total_bytes = resident_bytes = 0
     staging_sizes = {}
     staging_requested = (
-        kind == "qwen4_exp"
+        is_qwen4_exp_model_type(kind)
         and not mtp_resident
         and resident_fraction < 1
         and STAGING_AVAILABLE
@@ -1163,7 +1164,9 @@ def apply_moe_expert_offload(
             logger.info("moe expert offload: keeping MTP head resident: %s", path)
             continue
         checkpoint_path = (
-            _qwen35_checkpoint_prefix(store, path) if kind == "qwen3_5_moe" else path
+            _qwen35_checkpoint_prefix(store, path)
+            if kind in ("qwen3_5_moe", "qwen4_moe")
+            else path
         )
         view, reason = _resolve_store_view(glu, store, checkpoint_path)
         if view is None:
@@ -1262,7 +1265,7 @@ def estimate_offload_admission_bytes(
                 return full_size
             if kind == "inkling2_loop":
                 projs, nvfp4_ok = ("w13", "w2"), True
-            if kind in ("qwen3_5_moe", "inkling2_loop"):
+            if kind in ("qwen3_5_moe", "qwen4_moe", "inkling2_loop"):
                 from .moe_offload_compat import moe_offload_compatibility
 
                 if not moe_offload_compatibility(model_dir)[0]:

@@ -87,6 +87,19 @@ def test_fp8_blocks_repack_to_mxfp8_bit_exact():
     assert ok.item()
 
 
+def test_fp8_block_scales_map_every_power_of_two_to_its_e8m0_code():
+    exponents = np.arange(-127, 128)
+    block_scales = np.ldexp(np.float32(1), exponents).astype(np.float32)[None, :]
+    _, scales, ok = repack(
+        mx.zeros((128, 128 * exponents.size), dtype=mx.uint8), mx.array(block_scales)
+    )
+    assert ok.item()
+    np.testing.assert_array_equal(np.array(scales)[0, ::4], exponents + 127)
+    for bad in (0.0, -0.25, np.inf):
+        _, _, ok = repack(mx.zeros((128, 128), dtype=mx.uint8), mx.full((1, 1), bad))
+        assert not ok.item(), bad
+
+
 def test_convert_shard_layout_and_scale_rejection():
     experts = "model.layers.1.block_sparse_moe.experts"
     query = "model.layers.0.self_attn.linear_q_down_proj.weight"
@@ -945,26 +958,34 @@ def test_oqh_build_serves_rotated_experts(tmp_path, monkeypatch):
     monkeypatch.setattr(oq, "_load_calibration_data", lambda *a, **k: tokens)
     with pytest.raises(ValueError, match="below oQ4"):
         oq.quantize_oq_streaming(str(fp4), str(tmp_path / "oq4h"), 4, hadamard=True)
-    output = tmp_path / "oq3.5h"
+    output = tmp_path / "oq3h"
     oq.quantize_oq_streaming(
         str(fp4),
         str(output),
-        3.5,
+        3,
         hadamard=True,
         imatrix_num_samples=len(tokens),
         imatrix_seq_length=tokens.shape[1],
     )
     config = json.loads((output / "config.json").read_text())
-    entries = config[oqh_format.CONFIG_KEY]["tensors"]
-    experts = {
-        f"language_model.model.layers.{i}.ffn.switch_mlp.{part}"
-        for i in (1, 2)
-        for part in ("gate_proj", "up_proj", "down_proj")
+    assert config[oqh_format.CONFIG_KEY]["version"] == oqh_format.TRELLIS_VERSION
+    layers = "language_model.model.layers"
+    assert set(config[oqh_format.CONFIG_KEY]["tensors"]) == {
+        *(f"{layers}.0.ffn.{p}_proj" for p in ("gate", "up", "down")),
+        *(
+            f"{layers}.{i}.ffn.{part}"
+            for i in (1, 2)
+            for part in (
+                "switch_mlp.gate_up_proj",
+                "switch_mlp.down_proj",
+                "fc1_latent_proj",
+                "fc2_latent_proj",
+                "shared_experts.gate_proj",
+                "shared_experts.up_proj",
+                "shared_experts.down_proj",
+            )
+        ),
     }
-    kept = {
-        p for p in experts if config["quantization"].get(p, {}).get("mode") == "mxfp4"
-    }
-    assert kept and set(entries) == experts - kept
     install_load_hook()
     reference, _ = loading.load(fp4, trust_remote_code=True)
     built, _ = loading.load(output, trust_remote_code=True)

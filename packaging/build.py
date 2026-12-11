@@ -13,7 +13,9 @@ Usage:
 """
 
 import argparse
+import hashlib
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -430,6 +432,31 @@ def _write_engine_commits(omlx_pkg_dir: Path):
         commits_file = omlx_pkg_dir / "_engine_commits.json"
         commits_file.write_text(json.dumps(commits, indent=2) + "\n")
         print(f"  Generated _engine_commits.json: {list(commits.keys())}")
+
+
+_MACOS_WHEEL_TAG_RE = re.compile(r"^Tag: \S+-macosx_(\d+)_(\d+)_\S+$", re.M)
+
+
+def sync_bundle_min_macos_version(info_plist: Path, site_packages: Path) -> str:
+    with info_plist.open("rb") as f:
+        current = plistlib.load(f)["LSMinimumSystemVersion"]
+    versions = [tuple(int(p) for p in current.split("."))]
+    for pattern in ("mlx-*.dist-info/WHEEL", "mlx_metal-*.dist-info/WHEEL"):
+        for wheel in site_packages.glob(pattern):
+            tags = _MACOS_WHEEL_TAG_RE.findall(wheel.read_text())
+            if tags:
+                versions.append(min((int(a), int(b)) for a, b in tags))
+    version = ".".join(str(p) for p in max(versions))
+    subprocess.run(
+        [
+            "/usr/libexec/PlistBuddy",
+            "-c",
+            f"Set :LSMinimumSystemVersion {version}",
+            str(info_plist),
+        ],
+        check=True,
+    )
+    return version
 
 
 # Maps each venvstacks layer name to the pyproject.toml sections whose
@@ -854,9 +881,6 @@ def _install_mflux(export_dir: Path):
     print("  ✓ mflux installed (PyTorch fallback loaders made lazy)")
 
 
-# paroquant version — keep in sync with pyproject.toml [paroquant] extra
-_PAROQUANT_VERSION = "0.1.14"
-
 
 def _install_paroquant(export_dir: Path):
     """Build paroquant wheel from PyPI and install --no-deps into framework."""
@@ -869,7 +893,7 @@ def _install_paroquant(export_dir: Path):
     run_cmd([
         sys.executable, "-m", "pip", "wheel",
         "--no-deps", "--wheel-dir", str(paro_wheels),
-        f"paroquant=={_PAROQUANT_VERSION}",
+        *_read_pyproject_requirements()["paroquant"],
     ])
 
     fw_site = (
@@ -1006,6 +1030,7 @@ _SPACY_MODEL_URL = (
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}/"
     f"{_SPACY_MODEL}-{_SPACY_MODEL_VERSION}-py3-none-any.whl"
 )
+_SPACY_MODEL_SHA256 = "1932429db727d4bff3deed6b34cfc05df17794f4a52eeb26cf8928f7c1a0fb85"
 
 
 def _install_spacy_model(export_dir: Path):
@@ -1034,6 +1059,11 @@ def _install_spacy_model(export_dir: Path):
 
     try:
         urllib.request.urlretrieve(_SPACY_MODEL_URL, whl_path)
+        digest = hashlib.sha256(whl_path.read_bytes()).hexdigest()
+        if digest != _SPACY_MODEL_SHA256:
+            raise RuntimeError(
+                f"{whl_path.name}: sha256 {digest}, expected {_SPACY_MODEL_SHA256}"
+            )
         with zipfile.ZipFile(whl_path) as zf:
             zf.extractall(fw_site)
         print(f"  ✓ {_SPACY_MODEL} installed")
@@ -1195,6 +1225,12 @@ def main():
                         help="Write _engine_commits.json into the given "
                              "staged omlx package directory and exit. "
                              "`build.sh` uses this after copying Resources/omlx.")
+    parser.add_argument("--sync-min-macos-version",
+                        nargs=2,
+                        metavar=("INFO_PLIST", "SITE_PACKAGES"),
+                        help="Sync LSMinimumSystemVersion in INFO_PLIST with "
+                             "embedded mlx/mlx-metal wheels in SITE_PACKAGES "
+                             "and print the resolved version.")
     parser.add_argument("--macos-target",
                         help="Target macOS version for mlx/mlx-metal wheels "
                              "(e.g. 26.0). Downloads platform-specific wheels "
@@ -1207,6 +1243,15 @@ def main():
 
     if args.write_engine_commits:
         _write_engine_commits(Path(args.write_engine_commits))
+        return
+
+    if args.sync_min_macos_version:
+        info_plist_arg, site_packages_arg = args.sync_min_macos_version
+        print(
+            sync_bundle_min_macos_version(
+                Path(info_plist_arg), Path(site_packages_arg)
+            )
+        )
         return
 
     print(f"Building {APP_NAME} v{VERSION}")

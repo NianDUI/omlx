@@ -236,6 +236,7 @@ class BatchedEngine(BaseEngine):
                 self._grammar_compiler = create_grammar_compiler(
                     self._tokenizer,
                     self._model,
+                    stop_token_ids=self._engine.engine.scheduler._get_stop_tokens(),
                     cache_limit_bytes=(
                         64 * 1024**2
                         if self.model_type == "k2_horizon"
@@ -1196,6 +1197,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: forward per-request overrides to the engine, mirroring
@@ -1286,6 +1288,7 @@ class BatchedEngine(BaseEngine):
             logits_observer=kwargs.get("logits_observer"),
             logprobs=bool(kwargs.get("logprobs", False)),
             top_logprobs=kwargs.get("top_logprobs"),
+            logit_bias=kwargs.get("logit_bias"),
         )
 
         # SpecPrefill: pass per-request overrides to engine

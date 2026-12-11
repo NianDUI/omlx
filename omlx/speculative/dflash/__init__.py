@@ -20,6 +20,7 @@ from __future__ import annotations
 import inspect
 import json
 import logging
+from contextvars import ContextVar
 from pathlib import Path
 from typing import Any
 
@@ -35,10 +36,41 @@ from ...model_settings import MAX_LIGHTNING_MTP_DRAFT_TOKENS
 from ...patches import qwen35_packed_linear
 from .drafter import DFlashDrafter
 from .variants import apply_partial_rope, load_mask_embedding
+from .vocabulary import DraftVocabulary
 
 logger = logging.getLogger(__name__)
 
 _FP16_MAX = 65504.0
+_CAUSAL_DFLASH2_BLOCK = 4
+
+
+_qwen4_target_depth = ContextVar("qwen4_dflash2_target_depth", default=None)
+_upstream_dflash2_from_dict = DFlash2Config.from_dict.__func__
+
+
+def _dflash2_from_dict(cls, params: dict) -> DFlash2Config:
+    dflash = params.get("dflash_config") or {}
+    ids = dflash.get("target_layer_ids") or params.get("target_layer_ids")
+    depth = _qwen4_target_depth.get()
+    if depth is not None:
+        if params.get("num_target_layers") is None:
+            params = {**params, "num_target_layers": depth}
+        if params.get("is_causal"):
+            # mlx-vlm: DFlash2Config.from_dict rejects causal blocks.
+            if set(params.get("layer_types") or ()) != {"sliding_attention"}:
+                raise ValueError(
+                    "Qwen4 causal DFlash2 requires sliding attention in every layer"
+                )
+            config = _upstream_dflash2_from_dict(cls, {**params, "is_causal": False})
+            config.is_causal = True
+            return config
+    if "num_target_layers" not in params and ids:
+        params = {**params, "num_target_layers": max(ids) + 1}
+    return _upstream_dflash2_from_dict(cls, params)
+
+
+# mlx-vlm: DFlash2Config.from_dict lacks DFlashConfig's num_target_layers fallback.
+DFlash2Config.from_dict = classmethod(_dflash2_from_dict)
 
 
 def resolve_block_size(
@@ -46,10 +78,17 @@ def resolve_block_size(
 ) -> int:
     """Clamp the block (anchor + proposals) to what Lightning MTP verifies.
 
-    ``max_rows`` is the target's own verify limit, when it has one.
+    ``max_rows`` is the target's own verify limit, when it has one. A causal
+    DFlash2 checkpoint defaults to a 4-token block, since its verifies past
+    three drafts do not pay back their cost.
     """
     trained = int(getattr(model.config, "block_size", 0) or 0)
-    block = int(requested or trained or 0)
+    default = trained
+    if trained and getattr(model.config, "is_causal", False) and hasattr(
+        model, "candidate_selector"
+    ):
+        default = min(trained, _CAUSAL_DFLASH2_BLOCK)
+    block = int(requested or default or 0)
     if block <= 1:
         raise ValueError("DFlash block size must cover the anchor and one proposal")
     limit = MAX_LIGHTNING_MTP_DRAFT_TOKENS + 1
@@ -58,6 +97,19 @@ def resolve_block_size(
     if trained and block > trained:
         block = trained
     return min(block, limit)
+
+
+def reports_confidence(model: nn.Module) -> bool:
+    """Whether the drafter's selection reports how sure it is of each position.
+
+    That is the fused candidate selection of a causal DFlash2 checkpoint.
+    """
+    selector = getattr(model, "candidate_selector", None)
+    return (
+        bool(getattr(model.config, "is_causal", False))
+        and getattr(model, "markov_head", None) is None
+        and getattr(selector, "top_k", None) == 16
+    )
 
 
 def resolve_verify_mode(mode: str | None) -> bool:
@@ -247,7 +299,17 @@ def load_dflash_drafter(
         assert local is not None and config is not None
         model, valid_vocab_size = _load_inkling2_dflash2(local, config, target_model)
     else:
-        model, kind = load_drafter(path, kind="dflash")
+        language_model = getattr(target_model, "language_model", target_model)
+        depth = (
+            len(language_model.model.layers)
+            if getattr(language_model, "model_type", None) == "qwen4_moe_text"
+            else None
+        )
+        token = _qwen4_target_depth.set(depth)
+        try:
+            model, kind = load_drafter(path, kind="dflash")
+        finally:
+            _qwen4_target_depth.reset(token)
         if kind != "dflash":
             raise ValueError(
                 f"{path} resolved to drafter kind {kind!r}, expected 'dflash'"
@@ -271,7 +333,9 @@ def load_dflash_drafter(
             quant_group_size,
         )
     apply_partial_rope(model, config)
-    mask_path = local / "mask_embedding.pt"
+    mask_path = local / "mask_embedding.safetensors"
+    if not mask_path.is_file():
+        mask_path = local / "mask_embedding.pt"
     mask_embedding = (
         load_mask_embedding(mask_path, int(config["hidden_size"]))
         if mask_path.is_file()
@@ -288,11 +352,11 @@ def load_dflash_drafter(
     language_model = getattr(target_model, "language_model", target_model)
     if inkling2_target:
         model.lm_head = language_model.lm_head
-    block = resolve_block_size(
-        model,
-        block_size,
-        getattr(language_model, "_omlx_mtp_max_verify_rows", None),
-    )
+    max_rows = getattr(language_model, "_omlx_mtp_max_verify_rows", None)
+    block = resolve_block_size(model, block_size, max_rows)
+    sized_block = None
+    if adaptive and block_size is None and reports_confidence(model):
+        sized_block = resolve_block_size(model, model.config.block_size, max_rows)
     mx.eval(model.parameters())
     if qwen35_packed_linear.enabled(target_model):
         packed = qwen35_packed_linear.pack_drafter(model)
@@ -305,9 +369,18 @@ def load_dflash_drafter(
         if softcap_mode == "after_correction"
         else None
     )
+    vocabulary = None
+    if (
+        tokenizer is not None
+        and valid_vocab_size is None
+        and hasattr(model, "candidate_selector")
+        and getattr(model.config, "final_logit_softcapping", None) is None
+    ):
+        vocabulary = DraftVocabulary.build(getattr(model, "lm_head", None), tokenizer)
     drafter = DFlashDrafter(
         model,
         block_size=block,
+        sized_block=sized_block,
         source_path=path,
         adaptive=adaptive,
         window_size=window_size,
@@ -315,7 +388,11 @@ def load_dflash_drafter(
         mask_embedding=mask_embedding,
         post_softcap=post_softcap,
         valid_vocab_size=valid_vocab_size,
+        vocabulary=vocabulary,
     )
+    if getattr(language_model, "model_type", None) == "qwen4_moe_text":
+        drafter.context_copy = True
+        drafter.wide_after_one_window = True
     logger.info(
         "DFlash drafter loaded: path=%s kind=%s block=%d adaptive=%s target_layers=%s",
         path,
@@ -347,6 +424,9 @@ def detach_drafter(language_model: Any) -> DFlashDrafter | None:
     drafter.clear()
     language_model._omlx_drafter = None
     language_model._omlx_mtp_decode_enabled = False
+    drafter.model.embed_tokens = drafter.model.lm_head = None
+    drafter.model.argmax_from_hidden = None
+    drafter.vocabulary = None
     return drafter
 
 

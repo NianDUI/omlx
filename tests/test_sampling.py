@@ -24,6 +24,8 @@ from omlx.utils.sampling import (
     apply_top_p,
     apply_xtc,
     categorical_sampling,
+    fused_topk_logprobs,
+    make_logit_bias_processor,
     make_sampler,
     make_shared_sampler,
     select_logprobs,
@@ -323,6 +325,20 @@ def test_top_k_indices_matches_full_sort(vocab, top_k):
     assert mx.array_equal(expected, actual).item()
 
 
+@pytest.mark.parametrize("vocab, top_k", [(16384, 20), (1000, 64)])
+def test_fused_topk_logprobs_normalizes_raw_logits(vocab, top_k):
+    mx.random.seed(7)
+    logits = (mx.random.normal((9, vocab)) * 4).astype(mx.bfloat16)
+    ids, vals = fused_topk_logprobs(logits, top_k)
+    full = logits.astype(mx.float32)
+    full = full - mx.logsumexp(full, axis=-1, keepdims=True)
+    expected_ids = mx.sort(mx.argsort(-full, axis=-1)[:, :top_k], axis=-1)
+    assert mx.array_equal(mx.sort(ids, axis=-1), expected_ids).item()
+    expected = mx.take_along_axis(full, ids, axis=-1)
+    assert mx.allclose(vals, expected, atol=1e-5).item()
+    assert mx.all(vals[:, :-1] >= vals[:, 1:]).item()
+
+
 def test_make_shared_sampler_reuses_one_object_per_parameter_set():
     sampler = make_shared_sampler(temp=0.7, top_p=0.95, top_k=20)
     assert make_shared_sampler(temp=0.7, top_p=0.95, top_k=20) is sampler
@@ -414,6 +430,21 @@ def test_select_logprobs_reads_batch_rows_on_host(dtype, tol):
     assert select_logprobs(rows[1], 5, 0)[1] == []
     forced = mx.array([-float("inf"), 0.0, -float("inf")])
     assert select_logprobs(forced, 1, 3) == (0.0, [(1, 0.0)])
+
+
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_logit_bias_processor_adds_bias_and_bans_at_minus_100(dtype):
+    proc = make_logit_bias_processor({0: 2.5, 2: -100.0, 4: -1.25})
+    logits = mx.array([[1.0, 2.0, 3.0, 4.0, 5.0]], dtype=dtype)
+    out = proc(mx.array([1]), logits)
+    mx.eval(out)
+    assert out.dtype == dtype
+    vals = out.astype(mx.float32)[0].tolist()
+    assert vals[0] == pytest.approx(3.5, abs=0.05)
+    assert vals[1] == pytest.approx(2.0, abs=0.05)
+    assert vals[2] == -float("inf")
+    assert vals[3] == pytest.approx(4.0, abs=0.05)
+    assert vals[4] == pytest.approx(3.75, abs=0.05)
 
 
 def _nucleus_rows(rows, vocab, dtype, scale, seed):

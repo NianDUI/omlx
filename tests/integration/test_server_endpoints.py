@@ -7,6 +7,7 @@ to verify request/response formats without loading actual models.
 """
 
 import json
+import os
 import re
 import threading
 from dataclasses import dataclass, field
@@ -70,6 +71,7 @@ class MockEmbeddingEngineImpl(EmbeddingEngine):
         # Don't call super().__init__ to avoid loading real model
         self._model_name = model_name
         self._model = None  # Set as None but present
+        self._transformers = False
         self.calls: List[Dict[str, Any]] = []
 
     @property
@@ -469,6 +471,7 @@ class TestHealthEndpoint:
         assert "status" in data
         assert "default_model" in data
         assert "engine_pool" in data
+        assert data["pid"] == os.getpid()
 
     def test_health_engine_pool_info(self, client):
         """Test that health response contains engine pool info."""
@@ -1192,6 +1195,34 @@ class TestCompletionEndpoint:
 
         assert response.status_code == 200
         assert mock_llm_engine.generate.call_args.kwargs["thinking_budget"] == 256
+
+    def test_completion_rejects_echo_and_logprobs(self, client):
+        response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "echo": True,
+                "logprobs": 1,
+            },
+        )
+
+        assert response.status_code == 400
+        body = response.json()
+        message = body["error"]["message"]
+        assert "logprobs" in message
+        assert "echo" in message
+
+        stream_response = client.post(
+            "/v1/completions",
+            json={
+                "model": "test-model",
+                "prompt": "Hello",
+                "stream": True,
+                "logprobs": 1,
+            },
+        )
+        assert stream_response.status_code == 400
 
 
 class TestChatCompletionEndpoint:
